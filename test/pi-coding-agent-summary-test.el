@@ -5,6 +5,7 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'pi-coding-agent)
+(require 'pi-coding-agent-test-common)
 
 (defun pi-coding-agent-summary-test--messages
     (name args content &optional details error)
@@ -456,6 +457,31 @@
       (let ((target (pi-coding-agent--file-target-at-point)))
         (should (equal "/tmp/nav/src/a.el" (plist-get target :emacs-path)))
         (should (= 20 (plist-get target :line)))))))
+
+(ert-deftest pi-coding-agent-test-read-optional-offset-summary-history ()
+  "Null and string offsets render and navigate in hot and cold history."
+  (dolist (case '(((:path "src/a.el") 1)
+                  ((:path "src/a.el" :offset :null :limit :null) 1)
+                  ((:path "src/a.el" :offset "230" :limit "100") 230)))
+    (dolist (hot-tail '(1 0))
+      (dolist (content '("alpha\nbeta" ""))
+        (let* ((args (car case))
+               (original (copy-tree args))
+               (line (cadr case)))
+          (with-temp-buffer
+            (pi-coding-agent-chat-mode)
+            (pi-coding-agent--set-chat-session-identity "/tmp/nav/")
+            (let ((pi-coding-agent-hot-tail-turn-count hot-tail))
+              (pi-coding-agent--display-session-history
+               (pi-coding-agent-summary-test--messages "read" args content)
+               (current-buffer)))
+            (goto-char (point-min))
+            (search-forward "read src/a.el")
+            (let ((target (pi-coding-agent--file-target-at-point)))
+              (should (equal "/tmp/nav/src/a.el"
+                             (plist-get target :emacs-path)))
+              (should (= line (plist-get target :line))))
+            (should (equal args original))))))))
 
 (provide 'pi-coding-agent-summary-test)
 ;;; pi-coding-agent-summary-test.el ends here

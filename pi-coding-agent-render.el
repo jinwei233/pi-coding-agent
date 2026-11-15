@@ -2470,6 +2470,13 @@ needed for compatibility, the current non-keyed pending block."
         (plist-member args prop)
       (error nil))))
 
+(defun pi-coding-agent--tool-arg-offset (args)
+  "Return ARGS' optional positive line offset as an integer, or nil."
+  (let ((offset (pi-coding-agent--tool-arg-get args :offset)))
+    (when (stringp offset)
+      (setq offset (string-to-number offset)))
+    (and (integerp offset) (> offset 0) offset)))
+
 (defun pi-coding-agent--tool-arg-path (args)
   "Extract path metadata from ARGS without signaling."
   (or (pi-coding-agent--tool-arg-get args :path)
@@ -3439,9 +3446,9 @@ if none exists, render the result at point without a live overlay."
               ;; Note: no [error] badge — error content in the block is sufficient,
               ;; and the overlay face already shifts to pi-coding-agent-tool-block-error.
               (when (and (equal tool-name "read")
-                         (pi-coding-agent--tool-arg-get args :offset))
+                         (pi-coding-agent--tool-arg-offset args))
                 (pi-coding-agent--tool-block-set-offset
-                 block (pi-coding-agent--tool-arg-get args :offset)))
+                 block (pi-coding-agent--tool-arg-offset args)))
               (when-let* ((line-map (plist-get truncation :line-map)))
                 (pi-coding-agent--tool-block-set-line-map block line-map))
               (pi-coding-agent--tool-overlay-finalize
@@ -3493,9 +3500,7 @@ if none exists, render the result at point without a live overlay."
                            (pi-coding-agent--tool-text-line-count written))
                           (pi-coding-agent--tool-byte-label written))))
                ("read"
-                (let* ((raw-offset (pi-coding-agent--tool-arg-get args :offset))
-                       (offset (if (stringp raw-offset) (string-to-number raw-offset)
-                                 raw-offset))
+                (let* ((offset (pi-coding-agent--tool-arg-offset args))
                        (end (and offset lines (> lines 0) (+ offset lines -1))))
                   (format "%s%s"
                           (if offset
@@ -3522,7 +3527,7 @@ if none exists, render the result at point without a live overlay."
           :error error-p
           :path path
           :command (and (stringp command) command)
-          :offset (pi-coding-agent--tool-arg-get args :offset)
+          :offset (pi-coding-agent--tool-arg-offset args)
           :line-count lines
           :summary summary
           :images (pi-coding-agent--tool-result-images content)
@@ -3944,7 +3949,7 @@ METADATA supplies explicit tool classification."
                        :raw-path (plist-get path-metadata :raw-path)
                        :path-error (plist-get path-metadata :path-error)
                        :command (and (stringp command) command)
-                       :offset (pi-coding-agent--tool-arg-get args :offset)
+                       :offset (pi-coding-agent--tool-arg-offset args)
                        :summary "running"
                        :added 0
                        :removed 0
@@ -4968,7 +4973,7 @@ no button face: discoverability comes from `help-echo' only."
                 (pi-coding-agent--hide-tool-block-header block))
               (when (equal tool-name "read")
                 (pi-coding-agent--tool-block-set-offset
-                 block (pi-coding-agent--tool-arg-get args :offset)))
+                 block (pi-coding-agent--tool-arg-offset args)))
               (pi-coding-agent--tool-block-refresh-overlay block)
               (overlay-put (pi-coding-agent--tool-block-overlay block)
                            'pi-coding-agent-tool-summary record)

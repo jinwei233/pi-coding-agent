@@ -476,6 +476,30 @@ Each turn is a list of tool specs (NAME ARGS CONTENT DETAILS ERROR)."
         (when (buffer-live-p detail-buffer)
           (kill-buffer detail-buffer))))))
 
+(ert-deftest pi-coding-agent-test-read-optional-offset-activity-live-and-history ()
+  "Live and historical read details handle null and string offsets."
+  (dolist (case '(((:path "lisp/a.el") 2)
+                  ((:path "lisp/a.el" :offset :null :limit :null) 2)
+                  ((:path "lisp/a.el" :offset "230" :limit "100") 231)))
+    (dolist (history '(nil t))
+      (pi-coding-agent-tool-activity-test--with-chat
+        (let ((args (car case)))
+          (if history
+              (pi-coding-agent-tool-activity-test--render-history
+               (list (list "read" args "alpha\nbeta")))
+            (pi-coding-agent--display-user-message "read")
+            (pi-coding-agent-tool-activity-test--render-tool
+             "call-1" "read" args "alpha\nbeta"))
+          (pi-coding-agent-tool-activity-test--goto-group)
+          (pi-coding-agent-toggle-tool-section)
+          (pi-coding-agent-tool-activity-test--goto "    read")
+          (pi-coding-agent-toggle-tool-section)
+          (pi-coding-agent-tool-activity-test--goto "    beta")
+          (let ((target (pi-coding-agent--file-target-at-point)))
+            (should (equal "/tmp/pi-tool-activity/lisp/a.el"
+                           (plist-get target :emacs-path)))
+            (should (= (cadr case) (plist-get target :line)))))))))
+
 (ert-deftest pi-coding-agent-test-tool-activity-history-multiple-calls-one-message ()
   "Multiple toolCall blocks in one assistant message preserve source order."
   (pi-coding-agent-tool-activity-test--with-chat
