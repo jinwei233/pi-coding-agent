@@ -3043,6 +3043,62 @@ Binds `chat-win' and `input-win' for use in BODY."
     (should-not pi-coding-agent--viewport-transaction-dirty-windows)
     (should-not pi-coding-agent--viewport-transaction-replacements)))
 
+(ert-deftest pi-coding-agent-test-viewport-reading-transaction-measures-once ()
+  "An established reading window measures its row once before each mutation."
+  (pi-coding-agent-test-with-split-layout
+    (let ((inhibit-read-only t))
+      (dotimes (index 80)
+        (insert (format "line %02d\n" index))))
+    (set-window-start chat-win (point-min))
+    (set-window-point chat-win 17)
+    (pi-coding-agent--viewport-reconcile-window chat-win)
+    (let ((measurements 0)
+          (measure (symbol-function 'count-screen-lines))
+          (inhibit-read-only t))
+      (cl-letf (((symbol-function 'count-screen-lines)
+                 (lambda (&rest args)
+                   (cl-incf measurements)
+                   (apply measure args))))
+        (pi-coding-agent--with-viewport-transaction
+          (should (= measurements 1))
+          (goto-char (point-max))
+          (insert "reply\n")
+          (pi-coding-agent--viewport-note-mutation 'append))
+        (should (= measurements 2)))
+      (should (= (window-point chat-win) 17)))))
+
+(ert-deftest pi-coding-agent-test-viewport-reading-capture-reuses-markers ()
+  "Reading captures retain markers while refreshing positions and metadata."
+  (pi-coding-agent-test-with-split-layout
+    (let ((inhibit-read-only t))
+      (dotimes (index 80)
+        (insert (format "line %02d\n" index))))
+    (set-window-point chat-win 17)
+    (pi-coding-agent--viewport-reconcile-window chat-win)
+    (let* ((state (pi-coding-agent--viewport-window-state chat-win))
+           (point-marker
+            (pi-coding-agent--viewport-state-point-marker state))
+           (start-marker
+            (pi-coding-agent--viewport-state-start-marker state)))
+      (setf (pi-coding-agent--viewport-state-replacements state)
+            '((1 9 0 1)))
+      (set-window-start chat-win 9)
+      (set-window-point chat-win 33)
+      (pi-coding-agent--viewport-reconcile-window chat-win)
+      (should (eq point-marker
+                  (pi-coding-agent--viewport-state-point-marker state)))
+      (should (eq start-marker
+                  (pi-coding-agent--viewport-state-start-marker state)))
+      (should (eq (marker-buffer point-marker) (current-buffer)))
+      (should (eq (marker-buffer start-marker) (current-buffer)))
+      (should (= (marker-position point-marker) 33))
+      (should (= (marker-position start-marker) 9))
+      (should (= (pi-coding-agent--viewport-state-saved-point state) 33))
+      (should (= (pi-coding-agent--viewport-state-saved-start state) 9))
+      (should (= (pi-coding-agent--viewport-state-point-row state)
+                 (count-screen-lines 9 33 nil chat-win)))
+      (should-not (pi-coding-agent--viewport-state-replacements state)))))
+
 (ert-deftest pi-coding-agent-test-viewport-replacement-restores-deleted-anchors ()
   "Deleted reading point and start use the registered replacement fallback."
   (pi-coding-agent-test-with-split-layout

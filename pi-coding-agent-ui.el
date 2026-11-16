@@ -232,7 +232,7 @@ process."
   :group 'pi-coding-agent)
 (make-variable-buffer-local 'pi-coding-agent-cross-read-batching-enabled)
 
-(defcustom pi-coding-agent-cross-read-batching-delay 0.016
+(defcustom pi-coding-agent-cross-read-batching-delay 0.033
   "Maximum seconds a mergeable Pi delta may wait for an adjacent delta."
   :type 'number
   :group 'pi-coding-agent)
@@ -2962,13 +2962,19 @@ larger window when the selected one cannot be split."
     (when (and (window-live-p window)
                (eq (window-buffer window)
                    (pi-coding-agent--viewport-state-chat state)))
-      (pi-coding-agent--viewport-clear-reading-markers state)
       (let ((point (window-point window))
             (start (window-start window)))
         (setf (pi-coding-agent--viewport-state-point-marker state)
-              (copy-marker point)
+              (set-marker
+               (or (pi-coding-agent--viewport-state-point-marker state)
+                   (make-marker))
+               point (current-buffer))
               (pi-coding-agent--viewport-state-start-marker state)
-              (copy-marker start)
+              (set-marker
+               (or (pi-coding-agent--viewport-state-start-marker state)
+                   (make-marker))
+               start (current-buffer))
+              (pi-coding-agent--viewport-state-replacements state) nil
               (pi-coding-agent--viewport-state-saved-point state) point
               (pi-coding-agent--viewport-state-saved-start state) start
               (pi-coding-agent--viewport-state-point-row state)
@@ -3099,8 +3105,11 @@ When CAPTURE is non-nil, refresh its logical reading anchors."
     (when changed
       (force-mode-line-update t))))
 
-(defun pi-coding-agent--viewport-reconcile-window (window)
-  "Synchronize WINDOW's state with its current point-at-end mode."
+(defun pi-coding-agent--viewport-reconcile-window
+    (window &optional defer-reading-capture)
+  "Synchronize WINDOW's state with its current point-at-end mode.
+DEFER-READING-CAPTURE skips refreshing unchanged reading anchors when the
+caller will capture them immediately afterward."
   (when (and (window-live-p window)
              (eq (window-buffer window) (current-buffer))
              (not pi-coding-agent--settling-following-window))
@@ -3108,7 +3117,8 @@ When CAPTURE is non-nil, refresh its logical reading anchors."
       (unless (pi-coding-agent--viewport-state-settling state)
         (if (pi-coding-agent--window-following-p window)
             (pi-coding-agent--viewport-enter-following state)
-          (pi-coding-agent--viewport-enter-reading state t))))))
+          (pi-coding-agent--viewport-enter-reading
+           state (not defer-reading-capture)))))))
 
 (defun pi-coding-agent--viewport-post-command ()
   "Synchronize the selected Pi viewport after an interactive command."
@@ -3209,7 +3219,7 @@ This hook only writes state; it never changes window geometry."
         pi-coding-agent--viewport-transaction-replacements nil)
   (cl-incf pi-coding-agent--viewport-transaction-capture-count)
   (dolist (window (get-buffer-window-list (current-buffer) nil t))
-    (pi-coding-agent--viewport-reconcile-window window)
+    (pi-coding-agent--viewport-reconcile-window window t)
     (let ((state (pi-coding-agent--viewport-window-state window)))
       (if (pi-coding-agent--viewport-visible-window-p window)
           (progn
