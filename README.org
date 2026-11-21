@@ -269,9 +269,9 @@ mode takes effect in new chats or an explicit transcript rebuild; it does not
 rewrite canonical messages or session files.  Set the mode back to =legacy=
 and rebuild to restore the previous presentation.
 
-Markdown pipe tables get a display-only treatment: wide tables are
-wrapped and drawn to neatly fit window width, with cleaner separators,
-while the underlying buffer text remains ordinary Markdown.
+Markdown pipe tables wrap to the window width with cleaner separators.
+By default this is display-only; =pi-coding-agent-table-rendering= can also
+select real buffer text for natural selection and copying.
 
 Press =RET= on one strict file target at point: a file-content row in tool
 output, a plain path reference, or the label of a local Markdown link.
@@ -720,7 +720,19 @@ applies here: =emoji= renders =▸ 💭 · <first line>= and =none= renders
 
 ** Markdown tables 🧮
 
-Pipe tables in the chat buffer are beautified as a display-only view.
+Set =pi-coding-agent-table-rendering= to =buffer-text= before creating a
+session to make rendered table characters real buffer text.  Copy, selection
+and cursor motion then match the visible grid.  The raw-table toggle restores
+Markdown from lightweight metadata, and session files remain unchanged.
+Streaming text blocks stay Markdown until completion.  Visible tables reflow
+in a coalesced idle pass when width changes (including split/focus toggles);
+offscreen history waits until visited.  The last two layouts are cached, and
+unchanged layouts do not rewrite text.  Very large tables (over 32 KiB or 256
+lines, or a projection over 64 KiB/512 lines) keep selectable Markdown to bound
+interactive reflow work.  If a chat
+appears in several windows, the smallest visible width owns its text layout.
+
+The default =overlay= backend beautifies tables as a display-only view.
 Recent tables re-wrap automatically when the chat window width
 changes.  Older history stays frozen at its previous width to avoid
 expensive whole-buffer redisplay on every resize.  Tool blocks in

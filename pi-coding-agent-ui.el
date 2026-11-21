@@ -490,6 +490,16 @@ are offered.  Nil exposes every runtime model."
   :type 'number
   :group 'pi-coding-agent)
 
+(defcustom pi-coding-agent-table-rendering 'overlay
+  "How chat tables are rendered.
+`overlay' keeps canonical Markdown in the buffer and replaces its display.
+`buffer-text' writes selectable rendered characters into the buffer, keeping
+Markdown in table metadata for responsive reflow and the raw-table toggle.
+Streaming tables remain Markdown until their text block finishes.  Session
+JSONL remains canonical in both modes.  Set this before creating sessions."
+  :type '(choice (const overlay) (const buffer-text))
+  :group 'pi-coding-agent)
+
 (defcustom pi-coding-agent-prettify-tables t
   "Whether display-only markdown tables use prettier visible separators.
 When non-nil, table overlays replace raw markdown pipes and separator rows

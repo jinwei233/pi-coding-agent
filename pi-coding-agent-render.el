@@ -7184,7 +7184,8 @@ line metadata."
 
 (defun pi-coding-agent--semantic-link-url-at-point ()
   "Return browser URL from a Markdown link label at point, or nil."
-  (condition-case nil
+  (or (get-text-property (point) 'pi-coding-agent-table-url)
+      (condition-case nil
       (save-restriction
         (widen)
         (let ((pi-coding-agent--semantic-link-resolver-parsers (list :active))
@@ -7208,7 +7209,7 @@ line metadata."
             (pi-coding-agent--semantic-link-cleanup-parser-state state))
           url))
     (pi-coding-agent-semantic-link-parser-error nil)
-    (error nil)))
+    (error nil))))
 
 (defun pi-coding-agent--semantic-link-parser-overlays ()
   "Return every inline-parser overlay md-ts could adopt in this buffer.
@@ -8699,6 +8700,7 @@ an existing history-load generation; otherwise this function creates one."
                              (pi-coding-agent--invalidate-history-loads)))
              (progress-display pi-coding-agent--output-progress-display)
              (tool-display pi-coding-agent--tool-activity-display)
+             (table-rendering pi-coding-agent-table-rendering)
              (stable-viewport
               pi-coding-agent-history-replay-stable-viewport)
              (render-buffer
@@ -8721,7 +8723,8 @@ an existing history-load generation; otherwise this function creates one."
           (with-current-buffer render-buffer
             (pi-coding-agent-chat-mode)
             (setq-local pi-coding-agent--output-progress-display progress-display
-                        pi-coding-agent--tool-activity-display tool-display)))
+                        pi-coding-agent--tool-activity-display tool-display
+                        pi-coding-agent-table-rendering table-rendering)))
         (with-current-buffer render-buffer
           (let ((inhibit-read-only t))
             (pi-coding-agent--prepare-session-history-display messages)))

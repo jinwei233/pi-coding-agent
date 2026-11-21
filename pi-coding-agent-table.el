@@ -1,4 +1,4 @@
-;;; pi-coding-agent-table.el --- Display-only table decoration -*- lexical-binding: t; -*-
+;;; pi-coding-agent-table.el --- Responsive chat table rendering -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Daniel Nouri
 
@@ -25,11 +25,13 @@
 
 ;;; Commentary:
 
-;; Display-only markdown pipe table rendering for pi-coding-agent chat buffers.
+;; Responsive markdown pipe table rendering for pi-coding-agent chat buffers.
 ;;
 ;; Detects pipe tables via tree-sitter, wraps them to the window width via
 ;; `markdown-table-wrap', and renders the wrapped output as per-line display
-;; overlays.  The raw buffer text stays canonical — overlays are disposable.
+;; overlays by default.  The optional buffer-text backend stores raw Markdown
+;; in metadata and writes real selectable characters, reflowing visible tables
+;; outside redisplay.  Session data always remains canonical.
 ;;
 ;; Key entry points for the render module:
 ;; - `pi-coding-agent--decorate-tables-in-region' — stable path
@@ -45,6 +47,10 @@
 (require 'pi-coding-agent-ui)
 (require 'cl-lib)
 (require 'markdown-table-wrap)
+
+(defvar pi-coding-agent--assistant-projection-mode)
+(defvar pi-coding-agent--assistant-text-start-marker)
+(declare-function pi-coding-agent--semantic-link-url-at-point "pi-coding-agent-render")
 
 ;; Persistent fontification buffer for visible-string extraction.  Global
 ;; (not buffer-local) because Emacs is single-threaded: the erase-insert-
@@ -121,7 +127,13 @@ Excludes columns reserved by fringes such as line-number display."
 
 (defun pi-coding-agent--chat-display-width ()
   "Return the usable character width of the chat window, or 80 if hidden."
-  (or (pi-coding-agent--chat-window-width) 80))
+  (or (when (eq pi-coding-agent-table-rendering 'buffer-text)
+        ;; Real text has one layout per buffer: use the smallest visible
+        ;; window to avoid alternating widths when focus moves between them.
+        (when-let* ((windows (get-buffer-window-list
+                             (current-buffer) nil 'visible)))
+          (apply #'min (mapcar #'window-max-chars-per-line windows))))
+      (pi-coding-agent--chat-window-width) 80))
 
 ;;;; Hot-Tail Resize Refresh
 
@@ -137,7 +149,9 @@ Excludes columns reserved by fringes such as line-number display."
   "Refresh hot-tail tables after a visible chat-width change.
 Also catches up on deferred decoration when the buffer becomes
 visible after streaming while hidden."
-  (when-let* ((width (pi-coding-agent--chat-window-width)))
+  (if (eq pi-coding-agent-table-rendering 'buffer-text)
+      (pi-coding-agent--schedule-text-tables)
+    (when-let* ((width (pi-coding-agent--chat-window-width)))
     (when (or pi-coding-agent--table-decoration-pending
               (not (equal width pi-coding-agent--last-table-display-width)))
       (setq pi-coding-agent--table-decoration-pending nil)
@@ -148,7 +162,7 @@ visible after streaming while hidden."
         ;; `pi-coding-agent-gui-test-table-resize-refreshes-hot-tail-only'.
         (pi-coding-agent--with-scroll-preservation
           (save-excursion
-            (pi-coding-agent--refresh-hot-tail-tables width)))))))
+            (pi-coding-agent--refresh-hot-tail-tables width))))))))
 
 ;;;; Tree-Sitter Detection
 
@@ -233,7 +247,11 @@ their existing overlays.  Skips decoration when the buffer has no
 visible window; sets `pi-coding-agent--table-decoration-pending'
 so the hot-tail refresh hook can catch up on visibility."
   (when (and pi-coding-agent--message-start-marker
-             pi-coding-agent--streaming-marker)
+             pi-coding-agent--streaming-marker
+             ;; Canonical Markdown must stay intact while deltas append and
+             ;; wrapper normalization can still replace the active block.
+             (or (not (eq pi-coding-agent-table-rendering 'buffer-text))
+                 (null pi-coding-agent--assistant-projection-mode)))
     (if (pi-coding-agent--chat-buffer-hidden-p)
         (setq pi-coding-agent--table-decoration-pending t)
       (let* ((start (marker-position pi-coding-agent--message-start-marker))
@@ -351,6 +369,18 @@ Cells with no inline syntax characters are returned as-is."
       (condition-case-unless-debug nil
           (font-lock-ensure)
         (error nil))
+      (when (and (fboundp 'pi-coding-agent--semantic-link-url-at-point)
+                 (string-match-p "\\[" markdown))
+        ;; Capture hidden link destinations before markup is removed.  The
+        ;; resulting property survives cell wrapping and real-text insertion.
+        (save-excursion
+          (goto-char (point-min))
+          (while (re-search-forward "\\[\\([^]\n]+\\)\\]" nil t)
+            (let ((beg (match-beginning 1)) (end (match-end 1)))
+              (goto-char beg)
+              (when-let* ((url (pi-coding-agent--semantic-link-url-at-point)))
+                (put-text-property beg end 'pi-coding-agent-table-url url))
+              (goto-char end)))))
       (pi-coding-agent--visible-text (point-min) (point-max)))))
 
 ;;;; Cell Rendering
@@ -1140,9 +1170,264 @@ graphical sessions fail closed when no live target window is available."
       (when-let* ((window (pi-coding-agent--chat-display-window)))
         (pi-coding-agent--table-groups-pixel-safe-p groups window))))
 
-;;;; Overlay Creation
+;;;; Selectable Text Projection
+
+(defvar-local pi-coding-agent--text-table-timer nil
+  "Coalesced visible-table reflow timer, never a redisplay-time mutation.")
+
+(defvar-local pi-coding-agent--text-table-refreshing nil
+  "Non-nil during the selectable table reflow pass.")
+
+(defun pi-coding-agent--text-table-overlays (beg end)
+  "Return selectable table metadata overlapping BEG..END."
+  (cl-remove-if-not
+   (lambda (ov) (overlay-get ov 'pi-coding-agent-table-text))
+   (overlays-in beg end)))
+
+(defun pi-coding-agent--text-table-string (raw width)
+  "Project RAW Markdown to real characters at WIDTH, or return RAW."
+  (if (or (> (string-bytes raw) 32768)
+          (> (cl-count ?\n raw) 256))
+      ;; A single giant table is not an interactive work bound.  Preserve its
+      ;; selectable Markdown rather than blocking focus on a full grid pass.
+      raw
+    (let* ((trimmed (string-trim-right raw "\n+"))
+         (trailing (substring raw (length trimmed)))
+         (projection (pi-coding-agent--table-display-projection
+                      (split-string trimmed "\n") width))
+         (groups (and projection
+                      (pi-coding-agent--table-neutralize-groups
+                       (plist-get projection :groups)))))
+    (if (and groups
+             (pi-coding-agent--table-display-safe-p
+              groups (plist-get projection :ascii-cells-p)))
+        (let ((text (concat (mapconcat (lambda (group)
+                                        (mapconcat #'identity group "\n"))
+                                      groups "\n") trailing)))
+          (if (or (> (string-bytes text) 65536)
+                  (> (cl-count ?\n text) 512))
+              raw
+            text))
+      raw))))
+
+(defun pi-coding-agent--text-table-find-token (token text cursor)
+  "Find whole TOKEN in TEXT after CURSOR, ignoring substring collisions."
+  (let ((separators (string-to-list " \t\n│┼─┌┐└┘├┤|")) found)
+    (catch 'found
+      (while (setq found (string-search token text cursor))
+        (let ((end (+ found (length token))))
+          (when (and (or (= found 0) (memq (aref text (1- found)) separators))
+                     (or (= end (length text)) (memq (aref text end) separators)))
+            (throw 'found found))
+          (setq cursor end)))
+      nil)))
+
+(defun pi-coding-agent--text-table-map-position (position beg old text)
+  "Map POSITION in OLD table at BEG to a token occurrence in new TEXT.
+Real-text reflow restores reading anchors after bounded delete/insert."
+  (let* ((index (- position beg))
+         (start index) (end index)
+         (separators " \t\n│┼─┌┐└┘├┤|")
+         (new (substring-no-properties text)))
+    (while (and (> start 0)
+                (not (memq (aref old (1- start)) (string-to-list separators))))
+      (setq start (1- start)))
+    (while (and (< end (length old))
+                (not (memq (aref old end) (string-to-list separators))))
+      (setq end (1+ end)))
+    (let* ((token (substring old start end))
+           (offset (- index start))
+           (ordinal 0) (cursor 0) found)
+      (unless (string-empty-p token)
+        (while (and (<= cursor start)
+                    (setq found (pi-coding-agent--text-table-find-token token old cursor))
+                    (<= found start))
+          (cl-incf ordinal)
+          (setq cursor (+ found (length token))))
+        (setq cursor 0 found nil)
+        (dotimes (_ ordinal)
+          (setq found (pi-coding-agent--text-table-find-token token new cursor))
+          (when found (setq cursor (+ found (length token))))))
+      (+ beg (if found (+ found offset)
+               (min (length new)
+                    (round (* (/ (float index) (max 1 (length old)))
+                              (length new)))))))))
+
+(defun pi-coding-agent--text-table-reflow (ov width &optional raw-p)
+  "Reflow table metadata OV at WIDTH, revealing Markdown when RAW-P.
+Cache the last two layouts (normal/focus); skip unchanged text entirely.
+Replace only this table without diffing the transcript."
+  (let* ((raw (overlay-get ov 'pi-coding-agent-table-source))
+         (key (list width raw-p pi-coding-agent-prettify-tables
+                    pi-coding-agent-table-full-grid
+                    pi-coding-agent-table-cell-render-function
+                    (frame-parameter nil 'font)
+                    face-remapping-alist
+                    (and (boundp 'text-scale-mode-amount)
+                         text-scale-mode-amount)))
+         (cache (overlay-get ov 'pi-coding-agent-table-layouts))
+         (text (or (cdr (assoc key cache))
+                   (if raw-p raw
+                     (pi-coding-agent--text-table-string raw width))))
+         (beg (overlay-start ov))
+         (end (overlay-end ov)))
+    (unless (assoc key cache)
+      (overlay-put ov 'pi-coding-agent-table-layouts
+                   (seq-take (cons (cons key text) cache) 2)))
+    (unless (or (equal key (overlay-get ov 'pi-coding-agent-table-layout-key))
+                (equal (buffer-substring-no-properties beg end)
+                       (substring-no-properties text)))
+      (let ((inhibit-read-only t)
+            (buffer-undo-list t))
+        (pi-coding-agent--with-viewport-transaction
+          ;; Preserve reading markers explicitly without diff latency.
+          (let* ((old (buffer-substring-no-properties beg end))
+                 (markers
+                  (delete-dups
+                   (cons (mark-marker)
+                         (cl-loop for state in pi-coding-agent--viewport-state-registry
+                                  when (eq (pi-coding-agent--viewport-state-chat state)
+                                           (current-buffer))
+                                  append
+                                  (list (pi-coding-agent--viewport-state-point-marker state)
+                                        (pi-coding-agent--viewport-state-start-marker state))))))
+                 (anchors
+                  (delq nil (mapcar
+                             (lambda (marker)
+                               (when (and (markerp marker)
+                                          (eq (marker-buffer marker) (current-buffer))
+                                          (< beg (marker-position marker) end))
+                                 (cons marker (marker-position marker))))
+                             markers))))
+            (overlay-put ov 'evaporate nil)
+            (unwind-protect
+                (progn
+                  ;; Even a 10ms diff budget costs 50-70ms in native GUI Emacs.
+                  ;; Skip diffing altogether; restore token anchors explicitly.
+                  (replace-region-contents beg end text 0)
+                  (move-overlay ov beg (+ beg (length text)))
+                  (dolist (anchor anchors)
+                    (set-marker (car anchor)
+                                (pi-coding-agent--text-table-map-position
+                                 (cdr anchor) beg old text))))
+              (overlay-put ov 'evaporate t)))
+          ;; Restored token markers preserve reading positions in the table.
+          ;; Register the net length change at its old end, not a deletion of
+          ;; every cell (which would force readers back to the top border).
+          (pi-coding-agent--viewport-register-replacement
+           end end (- (length text) (- end beg))))))
+    (overlay-put ov 'pi-coding-agent-table-layout-key key)
+    (overlay-put ov 'pi-coding-agent-table-rendered text)
+    (with-silent-modifications
+      ;; Generated text already has its final inline colors.  Do not send a
+      ;; huge grid paragraph back through Markdown's lazy fontification.
+      (put-text-property (overlay-start ov) (overlay-end ov) 'fontified t))
+    (unless (equal key (overlay-get ov 'pi-coding-agent-table-faced-key))
+      (pi-coding-agent--restore-text-table-faces ov)
+      (overlay-put ov 'pi-coding-agent-table-faced-key key))))
+
+(defun pi-coding-agent--restore-text-table-faces (ov &optional start finish)
+  "Restore table OV's colors within START..FINISH, without display text."
+  (let ((text (overlay-get ov 'pi-coding-agent-table-rendered))
+        (beg (overlay-start ov))
+        (position (max 0 (- (or start (overlay-start ov)) (overlay-start ov))))
+        (limit (min (- (overlay-end ov) (overlay-start ov))
+                    (- (or finish (overlay-end ov)) (overlay-start ov))))
+        (inhibit-read-only t))
+    (when (and text (= (length text) (- (overlay-end ov) beg)))
+      (with-silent-modifications
+        (remove-text-properties
+         (+ beg position) (+ beg limit) '(display nil invisible nil)))
+      (while (< position limit)
+        (let ((next (next-single-property-change
+                     position 'face text limit)))
+          (with-silent-modifications
+            (put-text-property (+ beg position) (+ beg next) 'face
+                               (or (get-text-property position 'face text)
+                                   'default)))
+          (setq position next)))
+      (setq position (max 0 (- (or start beg) beg)))
+      (while (< position limit)
+        (let ((next (next-single-property-change
+                     position 'pi-coding-agent-table-url text limit)))
+          (with-silent-modifications
+            (put-text-property
+             (+ beg position) (+ beg next) 'pi-coding-agent-table-url
+             (get-text-property position 'pi-coding-agent-table-url text)))
+          (setq position next))))))
 
 (defun pi-coding-agent--decorate-table (beg end width)
+  "Render table BEG..END at WIDTH using the selected rendering backend."
+  (if (not (eq pi-coding-agent-table-rendering 'buffer-text))
+      (pi-coding-agent--decorate-table-overlay beg end width)
+    (let* ((beg (save-excursion (goto-char beg) (line-beginning-position)))
+           (ov (or (car (pi-coding-agent--text-table-overlays beg end))
+                   (let ((metadata (make-overlay beg end nil nil nil)))
+                     (overlay-put metadata 'pi-coding-agent-table-text t)
+                     (overlay-put metadata 'pi-coding-agent-table-source
+                                  (buffer-substring-no-properties beg end))
+                     (overlay-put metadata 'evaporate t)
+                     metadata))))
+      (pi-coding-agent--remove-table-overlays beg end)
+      (pi-coding-agent--text-table-reflow ov width)
+      t)))
+
+(defun pi-coding-agent--materialize-tables (beg end width)
+  "Reflow existing and new complete tables overlapping BEG..END at WIDTH."
+  (let* ((pi-coding-agent--text-table-refreshing t)
+         (existing (pi-coding-agent--text-table-overlays beg end))
+         (regions (pi-coding-agent--treesit-table-regions beg end))
+         (active (and pi-coding-agent--assistant-projection-mode
+                      (markerp pi-coding-agent--assistant-text-start-marker)
+                      (marker-position
+                       pi-coding-agent--assistant-text-start-marker)))
+         (candidates
+          (cl-remove-if
+           (lambda (r)
+             (or (and active (>= (cdr r) active))
+                 (pi-coding-agent--text-table-overlays (car r) (cdr r))
+                 (pi-coding-agent--table-raw-p (car r) (cdr r))
+                 (not (pi-coding-agent--table-has-data-row-p
+                       (car r) (cdr r)))))
+           regions)))
+    ;; Descending coordinates avoid stale tree-sitter node positions as
+    ;; projection changes buffer length.  Metadata overlays track later edits.
+    (dolist (r (reverse candidates))
+      (pi-coding-agent--decorate-table (car r) (cdr r) width))
+    (dolist (ov existing)
+      (unless (overlay-get ov 'pi-coding-agent-table-raw)
+        (pi-coding-agent--text-table-reflow ov width)))))
+
+(defun pi-coding-agent--refresh-visible-text-tables (buffer)
+  "Reflow only BUFFER's visible tables, safely outside redisplay."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq pi-coding-agent--text-table-timer nil)
+      (when (eq pi-coding-agent-table-rendering 'buffer-text)
+        (when-let* ((windows (get-buffer-window-list buffer nil 'visible)))
+          (let ((pi-coding-agent--text-table-refreshing t)
+                (width (pi-coding-agent--chat-display-width)))
+            (pi-coding-agent--with-viewport-transaction
+              (save-excursion
+                (dolist (window windows)
+                  (with-selected-window window
+                    (pi-coding-agent--materialize-tables
+                     (window-start window)
+                     (or (window-end window t) (point-max)) width)))))))))))
+
+(defun pi-coding-agent--schedule-text-tables ()
+  "Coalesce visible reflows; do not rewrite buffers during jit-lock."
+  (unless (or pi-coding-agent--text-table-refreshing
+              (timerp pi-coding-agent--text-table-timer)
+              (pi-coding-agent--chat-buffer-hidden-p))
+    (setq pi-coding-agent--text-table-timer
+          (run-with-idle-timer
+           0 nil #'pi-coding-agent--refresh-visible-text-tables
+           (current-buffer)))))
+
+;;;; Overlay Creation
+
+(defun pi-coding-agent--decorate-table-overlay (beg end width)
   "Create per-line display overlays for the raw table between BEG and END.
 WIDTH is the target display width.  The raw buffer text is preserved;
 each raw line gets its own overlay whose `display' property shows the
@@ -1206,10 +1491,14 @@ Idempotent: existing table overlays in the region are removed first."
          ;; used by org-mode and magit for batch operations.
          (gc-cons-threshold (max gc-cons-threshold (* 8 1024 1024))))
     (setq pi-coding-agent--last-table-display-width width)
-    (pi-coding-agent--remove-table-overlays beg end)
-    (dolist (region (pi-coding-agent--treesit-table-regions beg end))
-      (when (pi-coding-agent--table-has-data-row-p (car region) (cdr region))
-        (pi-coding-agent--decorate-table (car region) (cdr region) width)))))
+    (if (eq pi-coding-agent-table-rendering 'buffer-text)
+        (if (pi-coding-agent--chat-buffer-hidden-p)
+            (setq pi-coding-agent--table-decoration-pending t)
+          (pi-coding-agent--materialize-tables beg end width))
+      (pi-coding-agent--remove-table-overlays beg end)
+      (dolist (region (pi-coding-agent--treesit-table-regions beg end))
+        (when (pi-coding-agent--table-has-data-row-p (car region) (cdr region))
+          (pi-coding-agent--decorate-table (car region) (cdr region) width))))))
 
 ;;;; Lazy Scroll-Into-View Decoration (jit-lock)
 
@@ -1231,19 +1520,41 @@ table, so the region is grown to the full extent of every overlapping
 table before decorating; this keeps the idempotent overlay-removal in
 `pi-coding-agent--decorate-tables-in-region' aligned to whole tables and
 never leaves a table decorated from a partial range."
-  (when-let* ((regions (pi-coding-agent--treesit-table-regions beg end)))
-    (let ((full-beg (apply #'min beg (mapcar #'car regions)))
-          (full-end (apply #'max end (mapcar #'cdr regions))))
-      (pi-coding-agent--decorate-tables-in-region full-beg full-end))))
+  (if (eq pi-coding-agent-table-rendering 'buffer-text)
+      (progn
+        (dolist (ov (pi-coding-agent--text-table-overlays beg end))
+          (pi-coding-agent--restore-text-table-faces ov beg end))
+        ;; Never change buffer length inside fontification/redisplay.
+        (pi-coding-agent--schedule-text-tables))
+    (when-let* ((regions (pi-coding-agent--treesit-table-regions beg end)))
+      (let ((full-beg (apply #'min beg (mapcar #'car regions)))
+            (full-end (apply #'max end (mapcar #'cdr regions))))
+        (pi-coding-agent--decorate-tables-in-region full-beg full-end)))))
 
 ;;;; Cleanup
+
+(defun pi-coding-agent--cancel-text-table-refresh ()
+  "Cancel the finite reflow callback owned by the current chat."
+  (when (timerp pi-coding-agent--text-table-timer)
+    (cancel-timer pi-coding-agent--text-table-timer))
+  (setq pi-coding-agent--text-table-timer nil))
 
 (defun pi-coding-agent--cleanup-visible-string-buffer ()
   "Kill the persistent visible-string fontification buffer.
 Called from `pi-coding-agent--cleanup-on-kill' when a chat buffer dies."
+  (pi-coding-agent--cancel-text-table-refresh)
   (when (buffer-live-p pi-coding-agent--visible-string-buffer)
     (kill-buffer pi-coding-agent--visible-string-buffer)
     (setq pi-coding-agent--visible-string-buffer nil)))
+
+(defun pi-coding-agent--all-table-regions (beg end)
+  "Return raw Markdown and materialized table regions overlapping BEG..END."
+  (let ((metadata (pi-coding-agent--text-table-overlays beg end)))
+    (append
+     (mapcar (lambda (ov) (cons (overlay-start ov) (overlay-end ov))) metadata)
+     (cl-remove-if
+      (lambda (r) (pi-coding-agent--text-table-overlays (car r) (cdr r)))
+      (pi-coding-agent--treesit-table-regions beg end)))))
 
 ;;;; Toggle (reveal raw table text for inspection / copy)
 
@@ -1261,7 +1572,10 @@ Called from `pi-coding-agent--cleanup-on-kill' when a chat buffer dies."
 
 (defun pi-coding-agent--table-pretty-p (beg end)
   "Return non-nil when the table at BEG..END currently has display overlays."
-  (cl-some (lambda (ov) (overlay-get ov 'pi-coding-agent-table-display))
+  (cl-some (lambda (ov)
+             (or (overlay-get ov 'pi-coding-agent-table-display)
+                 (and (overlay-get ov 'pi-coding-agent-table-text)
+                      (not (overlay-get ov 'pi-coding-agent-table-raw)))))
            (overlays-in beg end)))
 
 (defun pi-coding-agent--mark-table-raw (beg end)
@@ -1279,23 +1593,34 @@ Called from `pi-coding-agent--cleanup-on-kill' when a chat buffer dies."
 
 (defun pi-coding-agent--table-at-point ()
   "Return (BEG . END) for the tree-sitter table at point, or nil."
-  (cl-find-if (lambda (r)
-                (and (>= (point) (car r)) (< (point) (cdr r))))
-              (pi-coding-agent--treesit-table-regions
-               (point-min) (point-max))))
+  (or (when-let* ((ov (car (pi-coding-agent--text-table-overlays
+                           (point) (min (1+ (point)) (point-max))))))
+        (cons (overlay-start ov) (overlay-end ov)))
+      (cl-find-if (lambda (r)
+                    (and (>= (point) (car r)) (< (point) (cdr r))))
+                  (pi-coding-agent--treesit-table-regions
+                   (point-min) (point-max)))))
 
 (defun pi-coding-agent--force-table-state (state regions width)
   "Apply STATE (`pretty' or `raw') to REGIONS at WIDTH."
-  (dolist (r regions)
-    (let ((beg (car r)) (end (cdr r)))
-      (pcase state
+  (dolist (r (if (eq pi-coding-agent-table-rendering 'buffer-text)
+                 (reverse (sort (copy-sequence regions)
+                                (lambda (a b) (< (car a) (car b)))))
+               regions))
+    (let* ((beg (car r)) (end (cdr r))
+           (text-ov (car (pi-coding-agent--text-table-overlays beg end))))
+      (if text-ov
+          (progn
+            (overlay-put text-ov 'pi-coding-agent-table-raw (eq state 'raw))
+            (pi-coding-agent--text-table-reflow text-ov width (eq state 'raw)))
+        (pcase state
         ('pretty
          (pi-coding-agent--unmark-table-raw beg end)
          (pi-coding-agent--remove-table-overlays beg end)
          (pi-coding-agent--decorate-table beg end width))
         ('raw
          (pi-coding-agent--remove-table-overlays beg end)
-         (pi-coding-agent--mark-table-raw beg end))))))
+         (pi-coding-agent--mark-table-raw beg end)))))))
 
 (defun pi-coding-agent-toggle-table-pretty (&optional arg)
   "Toggle the pretty rendering of the table at point, or all tables.
@@ -1312,13 +1637,13 @@ The optional prefix ARG overrides the toggle direction: a single
 \\[universal-argument] forces pretty on all tables, two force raw, and
 nil toggles as described above.
 
-The buffer text is always canonical (display-only overlays); toggling
-a table to raw reveals it for inspection / copy.  Toggle state is
-disposable: on resume / reload, pi re-renders all tables pretty from
-canonical (the default)."
+With overlay rendering the buffer text stays canonical.  With buffer-text
+rendering the raw toggle restores Markdown from table metadata.  In either
+mode, toggle state is disposable: resume/reload reconstructs pretty tables
+from canonical session data."
   (interactive "P")
   (let ((width (pi-coding-agent--chat-display-width))
-        (all (pi-coding-agent--treesit-table-regions
+        (all (pi-coding-agent--all-table-regions
               (point-min) (point-max))))
     (cond
      ;; C-u C-u → force raw on all.
@@ -1331,7 +1656,7 @@ canonical (the default)."
       (message "Tables pretty (%d)" (length all)))
      ;; Active region → toggle tables starting in the region.
      ((use-region-p)
-      (let* ((regs (pi-coding-agent--treesit-table-regions
+      (let* ((regs (pi-coding-agent--all-table-regions
                     (region-beginning) (region-end)))
              (any-pretty (cl-some
                           (lambda (r)

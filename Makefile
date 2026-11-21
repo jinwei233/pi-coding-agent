@@ -101,6 +101,7 @@ test: .deps-stamp
 		-l pi-coding-agent-tool-activity-test \
 		-l pi-coding-agent-reading-test \
 		-l pi-coding-agent-table-test \
+		-l pi-coding-agent-table-text-test \
 		-l pi-coding-agent-input-test \
 		-l pi-coding-agent-menu-test \
 		-l pi-coding-agent-model-switching-test \
@@ -138,7 +139,7 @@ test-transcript: .deps-stamp
 test-tool-activity: .deps-stamp
 	@$(BATCH_TEST) -l pi-coding-agent-tool-activity-test $(ERT_RUN)
 test-table: .deps-stamp
-	@$(BATCH_TEST) -l pi-coding-agent-table-test $(ERT_RUN)
+	@$(BATCH_TEST) -l pi-coding-agent-table-test -l pi-coding-agent-table-text-test $(ERT_RUN)
 test-input: .deps-stamp
 	@$(BATCH_TEST) -l pi-coding-agent-input-test $(ERT_RUN)
 test-menu: .deps-stamp
