@@ -8533,6 +8533,41 @@ Note: When called from async callbacks, pass CHAT-BUF explicitly."
     (treesit-parser-create 'markdown)
     (md-ts-setup)))
 
+(defun pi-coding-agent--move-history-render-markers (source target)
+  "Move SOURCE's indexed render markers to TARGET, keeping their identities.
+Window and layout markers already in TARGET stay there.  Visit shared render
+records once, including markers stored in overlay properties."
+  (let ((pending (mapcar (lambda (variable)
+                           (buffer-local-value variable source))
+                         pi-coding-agent--history-render-state-variables))
+        (seen (make-hash-table :test #'eq)))
+    (with-current-buffer source
+      (setq pending (append (car (overlay-lists))
+                            (cdr (overlay-lists)) pending)))
+    (while pending
+      (let ((object (pop pending)))
+        (unless (gethash object seen)
+          (cond
+           ((markerp object)
+            (when (eq (marker-buffer object) source)
+              (set-marker object (marker-position object) target)))
+           ((or (consp object) (vectorp object) (recordp object)
+                (hash-table-p object) (overlayp object))
+            (puthash object t seen)
+            (cond
+             ((consp object)
+              (push (car object) pending)
+              (push (cdr object) pending))
+             ((or (vectorp object) (recordp object))
+              (dotimes (index (length object))
+                (push (aref object index) pending)))
+             ((hash-table-p object)
+              (maphash (lambda (key value)
+                         (push key pending) (push value pending))
+                       object))
+             ((overlayp object)
+              (push (overlay-properties object) pending))))))))))
+
 (defun pi-coding-agent--commit-staged-history (job)
   "Commit the completed staged history in JOB to its target buffer."
   (let* ((render-buffer (pi-coding-agent--history-replay-job-buffer job))
@@ -8556,7 +8591,13 @@ Note: When called from async callbacks, pass CHAT-BUF explicitly."
                             (overlay-end overlay)))
                     (append (car (overlay-lists))
                             (cdr (overlay-lists)))))))
-            (buffer-swap-text render-buffer)
+            ;; Swapping text also moves TARGET's saved window/layout markers
+            ;; to staging; killing staging then detaches them.  Copy the text
+            ;; without a diff pass; the viewport transaction restores readers.
+            (delete-region (point-min) (point-max))
+            (insert-buffer-substring render-buffer)
+            (pi-coding-agent--move-history-render-markers
+             render-buffer target-buffer)
             (dolist (variable pi-coding-agent--history-render-state-variables)
               (set (make-local-variable variable)
                    (buffer-local-value variable render-buffer)))
@@ -8600,7 +8641,7 @@ Note: When called from async callbacks, pass CHAT-BUF explicitly."
                  (buffer-live-p buffer))
         ;; Render-owned markers, overlays, and caches now belong to TARGET-BUFFER.
         ;; The normal chat cleanup would clear those shared objects after the
-        ;; text swap, so discard the empty staging shell without that hook.
+        ;; commit, so discard staging without that hook.
         (with-current-buffer buffer
           (remove-hook 'kill-buffer-hook
                        #'pi-coding-agent--cleanup-on-kill t))

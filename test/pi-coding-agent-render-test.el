@@ -1804,6 +1804,108 @@ agent_end + next section's leading newline must not create triple newlines."
         (kill-buffer staging))
       (kill-buffer chat))))
 
+(ert-deftest pi-coding-agent-test-stable-history-keeps-layout-markers ()
+  "Staged history must not detach window configurations or buffer history."
+  (save-window-excursion
+    (let ((chat (generate-new-buffer " *pi-layout-marker-target*"))
+          (staging (generate-new-buffer " *pi-layout-marker-staging*"))
+          (input (generate-new-buffer " *pi-layout-marker-input*"))
+          (output (selected-window))
+          configuration external history completion)
+      (unwind-protect
+          (progn
+            (dolist (buffer (list chat staging))
+              (with-current-buffer buffer
+                (pi-coding-agent-chat-mode)
+                (let ((inhibit-read-only t))
+                  (insert "Complete history\n"))))
+            (set-window-buffer output chat)
+            (with-current-buffer chat
+              (setq external (copy-marker (point-min))
+                    history (list chat (copy-marker 1) (copy-marker 5))))
+            (let ((in (split-window-below)))
+              (set-window-buffer in input)
+              (select-window in)
+              (setq configuration (current-window-configuration))
+              (select-window output))
+            (let ((job (pi-coding-agent--make-history-replay-job
+                        :buffer staging :target-buffer chat :stable-viewport t
+                        :completion (lambda (success) (setq completion success)))))
+              (with-current-buffer chat
+                (setq pi-coding-agent--history-replay-job job))
+              (pi-coding-agent--finish-history-replay-job job t))
+            (should completion)
+            (should-not (buffer-live-p staging))
+            ;; Check before native restoration, which on the regression would
+            ;; damage the minibuffer while processing the detached snapshot.
+            (dolist (marker (cons external (cdr history)))
+              (should (eq (marker-buffer marker) chat)))
+            (set-window-configuration configuration)
+            (should (window-live-p (minibuffer-window)))
+            (set-window-prev-buffers output (list history))
+            (set-window-buffer output input)
+            (switch-to-prev-buffer output)
+            (should (eq (window-buffer output) chat))
+            (should (window-live-p (minibuffer-window))))
+        (dolist (buffer (list staging chat input))
+          (when (buffer-live-p buffer) (kill-buffer buffer)))))))
+
+(ert-deftest pi-coding-agent-test-stable-history-keeps-group-interaction ()
+  "Committed tool and thinking indexes remain usable after staging is killed."
+  (let ((chat (generate-new-buffer " *pi-group-marker-target*"))
+        (staging (generate-new-buffer " *pi-group-marker-staging*"))
+        (pi-coding-agent-thinking-activity-display 'grouped)
+        (messages
+         [(:role "user" :content "Inspect")
+          (:role "assistant"
+           :content [(:type "thinking" :thinking "Check the file")
+                     (:type "toolCall" :id "read-1" :name "read"
+                      :arguments (:path "/tmp/history.el"))])
+          (:role "toolResult" :toolCallId "read-1" :toolName "read"
+           :content [(:type "text" :text "file content")])
+          (:role "assistant" :content [(:type "text" :text "Done")])])
+        completion)
+    (unwind-protect
+        (progn
+          (dolist (buffer (list chat staging))
+            (with-current-buffer buffer
+              (pi-coding-agent-chat-mode)
+              (setq-local pi-coding-agent--tool-activity-display 'grouped
+                          pi-coding-agent--output-progress-display 'segmented
+                          pi-coding-agent--thinking-display 'hidden)))
+          (pi-coding-agent--display-session-history messages staging)
+          (let ((job (pi-coding-agent--make-history-replay-job
+                      :buffer staging :target-buffer chat :stable-viewport t
+                      :completion (lambda (success) (setq completion success)))))
+            (with-current-buffer chat
+              (setq pi-coding-agent--history-replay-job job))
+            (pi-coding-agent--finish-history-replay-job job t))
+          (should completion)
+          (should-not (buffer-live-p staging))
+          (with-current-buffer chat
+            (let ((record (pi-coding-agent--activity-record-for-tool "read-1"))
+                  (turn (car pi-coding-agent--reading-turns)))
+              (dolist (marker
+                       (list (pi-coding-agent--activity-record-start-marker record)
+                             (pi-coding-agent--activity-record-end-marker record)
+                             (pi-coding-agent--reading-turn-boundary turn)
+                             (pi-coding-agent--reading-turn-answer turn)
+                             (pi-coding-agent--reading-turn-start turn)
+                             (pi-coding-agent--reading-turn-end turn)))
+                (should (eq (marker-buffer marker) chat)))
+              (goto-char (pi-coding-agent--activity-record-start-marker record))
+              (pi-coding-agent-toggle-tool-section)
+              (should (pi-coding-agent--activity-record-expanded record))
+              (pi-coding-agent--activity-toggle-tool-detail
+               record (car (pi-coding-agent--activity-record-tools record)))
+              (should (string-match-p "file content" (buffer-string)))
+              (goto-char (pi-coding-agent--reading-turn-start turn))
+              (pi-coding-agent--reading-toggle)
+              (should (pi-coding-agent--reading-turn-expanded turn))
+              (should (string-match-p "Check the file" (buffer-string))))))
+      (dolist (buffer (list staging chat))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
 (ert-deftest pi-coding-agent-test-stable-history-restores-reading-window ()
   "A stable text swap restores a reading window through unified anchors."
   (save-window-excursion
